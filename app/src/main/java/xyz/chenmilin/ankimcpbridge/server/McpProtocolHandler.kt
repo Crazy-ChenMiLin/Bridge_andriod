@@ -3,6 +3,8 @@ package xyz.chenmilin.ankimcpbridge.server
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import xyz.chenmilin.ankimcpbridge.anki.AnkiRepository
+import xyz.chenmilin.ankimcpbridge.anki.InMemoryOperationStore
+import xyz.chenmilin.ankimcpbridge.anki.SafeAnkiRepository
 import xyz.chenmilin.ankimcpbridge.logging.AppLogRepository
 import xyz.chenmilin.ankimcpbridge.server.tools.*
 
@@ -18,10 +20,17 @@ import xyz.chenmilin.ankimcpbridge.server.tools.*
  * - initialize 支持 protocolVersion 协商：客户端声明支持的版本，服务端回协商后的版本。
  */
 class McpProtocolHandler(
-    private val ankiRepository: AnkiRepository,
+    ankiRepository: AnkiRepository,
     private val logRepo: AppLogRepository
 ) {
     private val toolRegistry = ToolRegistry()
+    private val confirmations = MutationConfirmationStore()
+    private val safeRepository = if (ankiRepository is SafeAnkiRepository) {
+        ankiRepository
+    } else {
+        SafeAnkiRepository(ankiRepository, InMemoryOperationStore())
+    }
+    private val ankiRepository: AnkiRepository = safeRepository
 
     init {
         registerTools()
@@ -34,13 +43,16 @@ class McpProtocolHandler(
         toolRegistry.register(EnsureDeckTool(ankiRepository))
         // 旧 Basic 写入工具（保留兼容）
         toolRegistry.register(AddBasicNoteTool(ankiRepository))
-        toolRegistry.register(AddBasicNotesTool(ankiRepository))
+        toolRegistry.register(AddBasicNotesTool(ankiRepository, confirmations))
         // v0.2.0 通用笔记类型读取与写入工具
         toolRegistry.register(ListNoteTypesTool(ankiRepository))
         toolRegistry.register(GetNoteTypeTool(ankiRepository))
         toolRegistry.register(AddNoteTool(ankiRepository))
-        toolRegistry.register(AddNotesTool(ankiRepository))
-        toolRegistry.register(DeleteNotesTool(ankiRepository))
+        toolRegistry.register(AddNotesTool(ankiRepository, confirmations))
+        toolRegistry.register(DeleteNotesTool(ankiRepository, confirmations))
+        toolRegistry.register(ListOperationsTool(safeRepository))
+        toolRegistry.register(UndoLastOperationTool(safeRepository, confirmations))
+        toolRegistry.register(PermanentlyDeleteNotesTool(safeRepository, confirmations))
         // PC Anki MCP compatible aliases for actions that map cleanly to
         // AnkiDroid's public ContentProvider API.
         registerPcCompatibleTools()
@@ -58,7 +70,7 @@ class McpProtocolHandler(
         toolRegistry.register(PcModelNamesAndIdsTool(ankiRepository))
         toolRegistry.register(PcModelFieldNamesTool(ankiRepository))
         toolRegistry.register(PcAddNoteTool(ankiRepository))
-        toolRegistry.register(PcAddNotesTool(ankiRepository))
+        toolRegistry.register(PcAddNotesTool(safeRepository, confirmations))
         toolRegistry.register(PcCanAddNotesTool(ankiRepository))
         toolRegistry.register(PcFindNotesTool(ankiRepository))
         toolRegistry.register(PcFindCardsTool(ankiRepository))
@@ -66,23 +78,23 @@ class McpProtocolHandler(
         toolRegistry.register(PcCardsInfoTool(ankiRepository))
         toolRegistry.register(PcCardsToNotesTool(ankiRepository))
         toolRegistry.register(PcGetDecksTool(ankiRepository))
-        toolRegistry.register(PcSuspendTool(ankiRepository))
+        toolRegistry.register(PcSuspendTool(ankiRepository, confirmations))
         toolRegistry.register(PcAreSuspendedTool(ankiRepository))
         toolRegistry.register(PcAreDueTool(ankiRepository))
         toolRegistry.register(PcGetIntervalsTool(ankiRepository))
         toolRegistry.register(PcUpdateNoteFieldsTool(ankiRepository))
-        toolRegistry.register(PcDeleteNotesTool(ankiRepository))
+        toolRegistry.register(PcDeleteNotesTool(ankiRepository, confirmations))
         toolRegistry.register(PcGetTagsTool(ankiRepository))
-        toolRegistry.register(PcAddTagsTool(ankiRepository))
-        toolRegistry.register(PcRemoveTagsTool(ankiRepository))
-        toolRegistry.register(PcReplaceTagsTool(ankiRepository))
+        toolRegistry.register(PcAddTagsTool(ankiRepository, confirmations))
+        toolRegistry.register(PcRemoveTagsTool(ankiRepository, confirmations))
+        toolRegistry.register(PcReplaceTagsTool(ankiRepository, confirmations))
         toolRegistry.register(PcModelTemplatesTool(ankiRepository))
         toolRegistry.register(PcModelFieldsOnTemplatesTool(ankiRepository))
         toolRegistry.register(PcModelStylingTool(ankiRepository))
         toolRegistry.register(PcGetCardsTool(ankiRepository))
         toolRegistry.register(PcGetDueCardsTool(ankiRepository))
         toolRegistry.register(PcPresentCardTool(ankiRepository))
-        toolRegistry.register(PcChangeDeckTool(ankiRepository))
+        toolRegistry.register(PcChangeDeckTool(ankiRepository, confirmations))
         toolRegistry.register(PcRateCardTool(ankiRepository))
         toolRegistry.register(PcDeckStatsTool(ankiRepository))
         toolRegistry.register(PcCollectionStatsTool(ankiRepository))
@@ -270,6 +282,6 @@ class McpProtocolHandler(
 
     companion object {
         const val SUPPORTED_PROTOCOL_VERSION = "2024-11-05"
-        const val SERVER_VERSION = "0.2.3"
+        const val SERVER_VERSION = "0.3.0"
     }
 }

@@ -113,7 +113,13 @@ class FakeAnkiRepository : AnkiRepository {
                 tags = request.tags
             )
         )
-        return AddNoteResult(success = true, noteId = noteId, deck = deck.name)
+        return AddNoteResult(
+            success = true,
+            noteId = noteId,
+            deck = deck.name,
+            persisted = true,
+            refreshNotified = !simulateRefreshFailure
+        )
     }
 
     override suspend fun addBasicNotes(request: AddBasicNotesRequest): BatchAddResult {
@@ -144,7 +150,7 @@ class FakeAnkiRepository : AnkiRepository {
             succeededIds.add(noteId)
         }
 
-        // 与真实实现保持一致的契约：批量路径不暴露 noteId（noteIdsAvailable=false）。
+        // 与真实实现保持一致：逐条路径返回可验证的 noteId。
         return BatchAddResult(
             requested = request.notes.size,
             submitted = succeededIds.size,
@@ -152,7 +158,9 @@ class FakeAnkiRepository : AnkiRepository {
             failed = calculateBatchFailed(request.notes.size, succeededIds.size),
             noteIds = succeededIds,
             noteIdsAvailable = true,
-            errors = errors
+            errors = errors,
+            persisted = succeededIds.isNotEmpty(),
+            refreshNotified = !simulateRefreshFailure
         )
     }
 
@@ -240,7 +248,7 @@ class FakeAnkiRepository : AnkiRepository {
 
         val submitted = validPlans.size
 
-        // 2) 按 noteTypeId 分组，逐模型插入（真实实现为逐模型 bulkInsert）
+        // 2) 按 noteTypeId 分组，用可注入失败模式覆盖部分失败边界。
         val grouped = validPlans.groupBy { it.noteTypeId }
         val groups: Map<Long, ModelBatchPlan<GenericPlan>> = grouped.mapValues { (noteTypeId, plans) ->
             ModelBatchPlan(
@@ -252,7 +260,7 @@ class FakeAnkiRepository : AnkiRepository {
 
         val summary = executeBatchInsert(groups) { noteTypeId, plans ->
             if (simulateModelInsertFailures.contains(noteTypeId)) {
-                // 整组插入失败（对应真实 bulkInsert 返回负值）
+                // 模拟某个笔记类型的整组写入失败。
                 -1
             } else {
                 val drop = if (simulatePartialInsert) simulatePartialInsertDrop else 0

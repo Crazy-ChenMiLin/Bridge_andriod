@@ -107,7 +107,7 @@ class McpProtocolTest {
         val toolNames = response.result!!.jsonObject["tools"]!!.jsonArray
             .map { it.jsonObject["name"]!!.jsonPrimitive.content }
 
-        assertEquals("tools/list should expose 49 supported tools", 49, toolNames.size)
+        assertEquals("tools/list should expose 52 supported tools", 52, toolNames.size)
         assertTrue(toolNames.containsAll(
             listOf(
                 "version", "multi", "listDecks", "deckNames", "deckNamesAndIds", "createDeck",
@@ -118,7 +118,8 @@ class McpProtocolTest {
                 "updateNoteFields", "deleteNotes", "getTags", "addTags", "removeTags",
                 "replaceTags", "modelTemplates", "modelFieldsOnTemplates", "modelStyling",
                 "get_cards", "get_due_cards", "present_card", "changeDeck", "rate_card",
-                "deckStats", "collection_stats", "delete_notes"
+                "deckStats", "collection_stats", "delete_notes",
+                "list_operations", "undo_last_operation", "permanently_delete_notes"
             )
         ))
         assertFalse("Android 不应暴露 PC GUI 占位工具", toolNames.contains("guiBrowse"))
@@ -439,20 +440,18 @@ class McpProtocolTest {
 
     @Test
     fun `pc compatible addNotes batch writes using shared modelName`() = runTest {
-        val response = parseResponse(handler.handleRequest(
-            buildRequest("tools/call", mapOf(
-                "name" to "addNotes",
-                "arguments" to mapOf(
-                    "deckName" to "PC Batch Alias",
-                    "modelName" to "Basic",
-                    "notes" to listOf(
-                        mapOf("fields" to mapOf("Front" to "Q1", "Back" to "A1")),
-                        mapOf("fields" to mapOf("Front" to "Q2", "Back" to "A2"), "tags" to listOf("one"))
-                    ),
-                    "tags" to listOf("shared")
-                )
-            ))
-        ))
+        val response = callToolWithConfirmation(
+            "addNotes",
+            mapOf(
+                "deckName" to "PC Batch Alias",
+                "modelName" to "Basic",
+                "notes" to listOf(
+                    mapOf("fields" to mapOf("Front" to "Q1", "Back" to "A1")),
+                    mapOf("fields" to mapOf("Front" to "Q2", "Back" to "A2"), "tags" to listOf("one"))
+                ),
+                "tags" to listOf("shared")
+            )
+        )
         assertNull(response.error)
         assertFalse(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
         val noteIds = Json.parseToJsonElement(
@@ -464,26 +463,24 @@ class McpProtocolTest {
 
     @Test
     fun `pc compatible addNotes accepts AnkiConnect per-note deck and model shape`() = runTest {
-        val response = parseResponse(handler.handleRequest(
-            buildRequest("tools/call", mapOf(
-                "name" to "addNotes",
-                "arguments" to mapOf(
-                    "notes" to listOf(
-                        mapOf(
-                            "deckName" to "PC Per Note A",
-                            "modelName" to "Basic",
-                            "fields" to mapOf("Front" to "Per note Q1", "Back" to "Per note A1")
-                        ),
-                        mapOf(
-                            "deckName" to "PC Per Note B",
-                            "modelName" to "Basic",
-                            "fields" to mapOf("Front" to "Per note Q2", "Back" to "Per note A2"),
-                            "tags" to listOf("per-note")
-                        )
+        val response = callToolWithConfirmation(
+            "addNotes",
+            mapOf(
+                "notes" to listOf(
+                    mapOf(
+                        "deckName" to "PC Per Note A",
+                        "modelName" to "Basic",
+                        "fields" to mapOf("Front" to "Per note Q1", "Back" to "Per note A1")
+                    ),
+                    mapOf(
+                        "deckName" to "PC Per Note B",
+                        "modelName" to "Basic",
+                        "fields" to mapOf("Front" to "Per note Q2", "Back" to "Per note A2"),
+                        "tags" to listOf("per-note")
                     )
                 )
-            ))
-        ))
+            )
+        )
         assertNull(response.error)
         assertFalse(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
         val noteIds = Json.parseToJsonElement(
@@ -498,7 +495,7 @@ class McpProtocolTest {
     }
 
     @Test
-    fun `pc compatible deleteNotes deletes existing notes`() = runTest {
+    fun `pc compatible deleteNotes safely recycles existing notes`() = runTest {
         val addResponse = parseResponse(handler.handleRequest(
             buildRequest("tools/call", mapOf(
                 "name" to "addNote",
@@ -514,19 +511,21 @@ class McpProtocolTest {
             addResponse.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
         ).jsonPrimitive.long
 
-        val deleteResponse = parseResponse(handler.handleRequest(
-            buildRequest("tools/call", mapOf(
-                "name" to "deleteNotes",
-                "arguments" to mapOf("notes" to listOf(noteId))
-            ))
-        ))
+        val deleteResponse = callToolWithConfirmation(
+            "deleteNotes",
+            mapOf("notes" to listOf(noteId))
+        )
         assertNull(deleteResponse.error)
         assertFalse(deleteResponse.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
-        assertTrue(ankiRepo.notesInfo(listOf(noteId)).isEmpty())
+        assertEquals(1, ankiRepo.notesInfo(listOf(noteId)).size)
+        assertEquals(
+            "MCP::Trash",
+            ankiRepo.getCards(limit = 100).first { it.noteId == noteId }.deckName
+        )
     }
 
     @Test
-    fun `native delete_notes reports deleted and missing counts`() = runTest {
+    fun `native delete_notes reports recycled and missing counts`() = runTest {
         val basic = ankiRepo.listNoteTypes().first { it.name == "Basic" }
         val added = ankiRepo.addNote(
             AddGenericNoteRequest(
@@ -537,20 +536,279 @@ class McpProtocolTest {
         )
         val noteId = added.noteId!!
 
-        val response = parseResponse(handler.handleRequest(
-            buildRequest("tools/call", mapOf(
-                "name" to "delete_notes",
-                "arguments" to mapOf("noteIds" to listOf(noteId, 999999999L))
-            ))
-        ))
+        val deleteArgs = mapOf<String, Any>("noteIds" to listOf(noteId, 999999999L))
+        val preview = parseResponse(
+            handler.handleRequest(buildRequest("tools/call", mapOf("name" to "delete_notes", "arguments" to deleteArgs)))
+        )
+        val previewJson = Json.parseToJsonElement(
+            preview.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonObject
+        assertEquals(1, previewJson["affectedCount"]!!.jsonPrimitive.int)
+        val response = parseResponse(
+            handler.handleRequest(
+                buildRequest(
+                    "tools/call",
+                    mapOf(
+                        "name" to "delete_notes",
+                        "arguments" to (deleteArgs + ("confirmationToken" to previewJson["confirmationToken"]!!.jsonPrimitive.content))
+                    )
+                )
+            )
+        )
         assertNull(response.error)
         assertTrue(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
         val result = Json.parseToJsonElement(
             response.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
         ).jsonObject
         assertEquals(2, result["requested"]!!.jsonPrimitive.int)
-        assertEquals(1, result["deleted"]!!.jsonPrimitive.int)
+        assertEquals(1, result["trashed"]!!.jsonPrimitive.int)
         assertEquals(1, result["missing"]!!.jsonPrimitive.int)
+        assertEquals(1, ankiRepo.notesInfo(listOf(noteId)).size)
+        assertEquals("MCP::Trash", ankiRepo.getCards(limit = 100).first { it.noteId == noteId }.deckName)
+    }
+
+    @Test
+    fun `batch add previews before mutation and confirmation token is one time`() = runTest {
+        val basicId = basicNoteTypeId()
+        val arguments = mapOf<String, Any>(
+            "deck" to "Preview Batch",
+            "notes" to listOf(
+                mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q1", "Back" to "A1")),
+                mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q2", "Back" to "A2"))
+            )
+        )
+        val before = ankiRepo.noteCount()
+        val preview = parseResponse(
+            handler.handleRequest(buildRequest("tools/call", mapOf("name" to "add_notes", "arguments" to arguments)))
+        )
+        val previewJson = Json.parseToJsonElement(
+            preview.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonObject
+        assertEquals("preview", previewJson["status"]!!.jsonPrimitive.content)
+        assertEquals(2, previewJson["affectedCount"]!!.jsonPrimitive.int)
+        assertEquals(before, ankiRepo.noteCount())
+
+        val token = previewJson["confirmationToken"]!!.jsonPrimitive.content
+        val confirmedArgs = arguments + ("confirmationToken" to token)
+        val confirmed = parseResponse(
+            handler.handleRequest(buildRequest("tools/call", mapOf("name" to "add_notes", "arguments" to confirmedArgs)))
+        )
+        assertFalse(confirmed.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(before + 2, ankiRepo.noteCount())
+
+        val reused = parseResponse(
+            handler.handleRequest(buildRequest("tools/call", mapOf("name" to "add_notes", "arguments" to confirmedArgs)))
+        )
+        assertTrue(reused.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(before + 2, ankiRepo.noteCount())
+    }
+
+    @Test
+    fun `bulk tag and move operations preview before changing Anki state`() = runTest {
+        val basic = ankiRepo.listNoteTypes().first { it.name == "Basic" }
+        val noteIds = (1..2).map { index ->
+            ankiRepo.addNote(
+                AddGenericNoteRequest(
+                    deck = "Bulk Source",
+                    noteTypeId = basic.id,
+                    fields = mapOf("Front" to "Q$index", "Back" to "A$index")
+                )
+            ).noteId!!
+        }
+
+        val tagArgs = mapOf<String, Any>("notes" to (noteIds + 999999999L), "tags" to "confirmed-tag")
+        val tagPreview = parseResponse(
+            handler.handleRequest(buildRequest("tools/call", mapOf("name" to "addTags", "arguments" to tagArgs)))
+        )
+        assertTrue(ankiRepo.notesInfo(noteIds).all { "confirmed-tag" !in it.tags })
+        val tagPreviewJson = Json.parseToJsonElement(
+            tagPreview.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonObject
+        assertEquals(2, tagPreviewJson["affectedCount"]!!.jsonPrimitive.int)
+        val tagToken = tagPreviewJson["confirmationToken"]!!.jsonPrimitive.content
+
+        ankiRepo.addTags(listOf(noteIds.first()), listOf("confirmed-tag"))
+        val staleConfirmation = parseResponse(
+            handler.handleRequest(
+                buildRequest("tools/call", mapOf("name" to "addTags", "arguments" to (tagArgs + ("confirmationToken" to tagToken))))
+            )
+        )
+        assertTrue(staleConfirmation.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        val tagConfirmed = callToolWithConfirmation("addTags", tagArgs)
+        assertFalse(tagConfirmed.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        assertTrue(ankiRepo.notesInfo(noteIds).all { "confirmed-tag" in it.tags })
+
+        val cardIds = ankiRepo.getCards(deckName = "Bulk Source", limit = 100).map { it.id }
+        val moveArgs = mapOf<String, Any>("cards" to (cardIds + 999999999L), "deck" to "Bulk Target")
+        val movePreview = parseResponse(
+            handler.handleRequest(buildRequest("tools/call", mapOf("name" to "changeDeck", "arguments" to moveArgs)))
+        )
+        assertTrue(cardIds.all { ankiRepo.presentCard(it)!!.deckName == "Bulk Source" })
+        val movePreviewJson = Json.parseToJsonElement(
+            movePreview.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonObject
+        assertEquals(2, movePreviewJson["affectedCount"]!!.jsonPrimitive.int)
+        val moveToken = movePreviewJson["confirmationToken"]!!.jsonPrimitive.content
+        val moveConfirmed = parseResponse(
+            handler.handleRequest(
+                buildRequest("tools/call", mapOf("name" to "changeDeck", "arguments" to (moveArgs + ("confirmationToken" to moveToken))))
+            )
+        )
+        assertFalse(moveConfirmed.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        assertTrue(cardIds.all { ankiRepo.presentCard(it)!!.deckName == "Bulk Target" })
+    }
+
+    @Test
+    fun `multi rejects mutating actions so confirmation cannot be bypassed`() {
+        val response = parseResponse(
+            handler.handleRequest(
+                buildRequest(
+                    "tools/call",
+                    mapOf(
+                        "name" to "multi",
+                        "arguments" to mapOf(
+                            "actions" to listOf(
+                                mapOf(
+                                    "action" to "addNote",
+                                    "params" to mapOf(
+                                        "deckName" to "Bypass",
+                                        "modelName" to "Basic",
+                                        "fields" to mapOf("Front" to "Q", "Back" to "A")
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        assertTrue(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(0, ankiRepo.noteCount())
+    }
+
+    @Test
+    fun `list_operations exposes a completed add record`() = runTest {
+        val add = parseResponse(
+            handler.handleRequest(
+                buildRequest(
+                    "tools/call",
+                    mapOf(
+                        "name" to "addNote",
+                        "arguments" to mapOf(
+                            "deckName" to "History",
+                            "modelName" to "Basic",
+                            "fields" to mapOf("Front" to "history", "Back" to "record")
+                        )
+                    )
+                )
+            )
+        )
+        assertFalse(add.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+
+        val history = parseResponse(
+            handler.handleRequest(
+                buildRequest("tools/call", mapOf("name" to "list_operations", "arguments" to mapOf("limit" to 5)))
+            )
+        )
+        val historyJson = Json.parseToJsonElement(
+            history.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonObject
+        val latest = historyJson["operations"]!!.jsonArray.first().jsonObject
+        assertEquals("add", latest["type"]!!.jsonPrimitive.content)
+        assertEquals("completed", latest["status"]!!.jsonPrimitive.content)
+        assertTrue(latest["undoable"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun `undo_last_operation previews then restores a recycled note`() = runTest {
+        val add = parseResponse(
+            handler.handleRequest(
+                buildRequest(
+                    "tools/call",
+                    mapOf(
+                        "name" to "addNote",
+                        "arguments" to mapOf(
+                            "deckName" to "Undo Source",
+                            "modelName" to "Basic",
+                            "fields" to mapOf("Front" to "undo", "Back" to "trash"),
+                            "tags" to listOf("keep")
+                        )
+                    )
+                )
+            )
+        )
+        val noteId = Json.parseToJsonElement(
+            add.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonPrimitive.long
+        callToolWithConfirmation("delete_notes", mapOf("noteIds" to listOf(noteId)))
+        val cardId = ankiRepo.getCards(limit = 100).first { it.noteId == noteId }.id
+        assertEquals("MCP::Trash", ankiRepo.presentCard(cardId)!!.deckName)
+
+        val preview = parseResponse(
+            handler.handleRequest(buildRequest("tools/call", mapOf("name" to "undo_last_operation", "arguments" to emptyMap<String, Any>())))
+        )
+        val previewJson = Json.parseToJsonElement(
+            preview.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonObject
+        assertEquals("preview", previewJson["status"]!!.jsonPrimitive.content)
+        assertTrue(previewJson["requiresUserConfirmation"]!!.jsonPrimitive.boolean)
+        assertEquals("trash", previewJson["undoOperationType"]!!.jsonPrimitive.content)
+        assertTrue(previewJson["undoOperationId"]!!.jsonPrimitive.content.isNotBlank())
+        assertEquals("MCP::Trash", ankiRepo.presentCard(cardId)!!.deckName)
+
+        val undo = parseResponse(
+            handler.handleRequest(
+                buildRequest(
+                    "tools/call",
+                    mapOf(
+                        "name" to "undo_last_operation",
+                        "arguments" to mapOf("confirmationToken" to previewJson["confirmationToken"]!!.jsonPrimitive.content)
+                    )
+                )
+            )
+        )
+        val undoJson = Json.parseToJsonElement(
+            undo.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonObject
+        assertTrue(undoJson["success"]!!.jsonPrimitive.boolean)
+        assertEquals("Undo Source", ankiRepo.presentCard(cardId)!!.deckName)
+        assertEquals(listOf("keep"), ankiRepo.notesInfo(listOf(noteId)).single().tags)
+    }
+
+    @Test
+    fun `permanent deletion requires recycle and a separate confirmation`() = runTest {
+        val added = parseResponse(
+            handler.handleRequest(
+                buildRequest(
+                    "tools/call",
+                    mapOf(
+                        "name" to "addNote",
+                        "arguments" to mapOf(
+                            "deckName" to "Permanent",
+                            "modelName" to "Basic",
+                            "fields" to mapOf("Front" to "permanent", "Back" to "delete")
+                        )
+                    )
+                )
+            )
+        )
+        val noteId = Json.parseToJsonElement(
+            added.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonPrimitive.long
+
+        val rejected = callToolWithConfirmation(
+            "permanently_delete_notes",
+            mapOf("noteIds" to listOf(noteId))
+        )
+        assertTrue(rejected.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(1, ankiRepo.notesInfo(listOf(noteId)).size)
+
+        callToolWithConfirmation("delete_notes", mapOf("noteIds" to listOf(noteId)))
+        val deleted = callToolWithConfirmation(
+            "permanently_delete_notes",
+            mapOf("noteIds" to listOf(noteId))
+        )
+        assertFalse(deleted.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
         assertTrue(ankiRepo.notesInfo(listOf(noteId)).isEmpty())
     }
 
@@ -1114,11 +1372,10 @@ class McpProtocolTest {
             mapOf("front" to "Q3", "back" to "A3")
         )
 
-        val request = buildRequest("tools/call", mapOf(
-            "name" to "add_basic_notes",
-            "arguments" to mapOf("deck" to "BatchDeck", "notes" to notes)
-        ))
-        val response = parseResponse(handler.handleRequest(request))
+        val response = callToolWithConfirmation(
+            "add_basic_notes",
+            mapOf("deck" to "BatchDeck", "notes" to notes)
+        )
         assertNull(response.error)
         val result = response.result!!
         assertTrue(result.jsonObject["isError"]!!.jsonPrimitive.boolean)
@@ -1147,14 +1404,13 @@ class McpProtocolTest {
             )
         }
 
-        val request = buildRequest("tools/call", mapOf(
-            "name" to "add_basic_notes",
-            "arguments" to mapOf(
+        val response = callToolWithConfirmation(
+            "add_basic_notes",
+            mapOf(
                 "deck" to "BatchDeck",
                 "notes" to notes
             )
-        ))
-        val response = parseResponse(handler.handleRequest(request))
+        )
         assertNull(response.error)
         assertFalse(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
         val content = response.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject
@@ -1345,11 +1601,10 @@ class McpProtocolTest {
             mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q2", "Back" to "A2", "Side" to "X")),
             mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q3", "Back" to "A3"))
         )
-        val request = buildRequest("tools/call", mapOf(
-            "name" to "add_notes",
-            "arguments" to mapOf("deck" to "MCP Test", "notes" to notes)
-        ))
-        val response = parseResponse(handler.handleRequest(request))
+        val response = callToolWithConfirmation(
+            "add_notes",
+            mapOf("deck" to "MCP Test", "notes" to notes)
+        )
         assertNull(response.error)
         val result = response.result!!
         assertTrue(result.jsonObject["isError"]!!.jsonPrimitive.boolean)
@@ -1484,9 +1739,10 @@ class McpProtocolTest {
             mapOf("noteTypeId" to algoId, "fields" to mapOf("题目" to "两数之和", "核心思路" to "HashMap", "复杂度" to "O(n)", "Java代码" to "x", "易错点" to "y", "来源" to "z")),
             mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q2", "Back" to "A2"))
         )
-        val response = parseResponse(handler.handleRequest(
-            buildRequest("tools/call", mapOf("name" to "add_notes", "arguments" to mapOf("deck" to "MCP Test", "notes" to notes)))
-        ))
+        val response = callToolWithConfirmation(
+            "add_notes",
+            mapOf("deck" to "MCP Test", "notes" to notes)
+        )
         assertNull(response.error)
         assertFalse(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
         val batch = Json.parseToJsonElement(
@@ -1518,9 +1774,10 @@ class McpProtocolTest {
         val notes = listOf(
             mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q1", "Back" to "A1"))
         )
-        val response = parseResponse(handler.handleRequest(
-            buildRequest("tools/call", mapOf("name" to "add_notes", "arguments" to mapOf("deck" to "MCP Test", "notes" to notes)))
-        ))
+        val response = callToolWithConfirmation(
+            "add_notes",
+            mapOf("deck" to "MCP Test", "notes" to notes)
+        )
         assertNull(response.error)
         // 写入成功但持久化失败 → isError=true
         assertTrue(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
@@ -1550,9 +1807,10 @@ class McpProtocolTest {
         val notes = listOf(
             mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q1", "Back" to "A1"))
         )
-        val response = parseResponse(handler.handleRequest(
-            buildRequest("tools/call", mapOf("name" to "add_notes", "arguments" to mapOf("deck" to "MCP Test", "notes" to notes)))
-        ))
+        val response = callToolWithConfirmation(
+            "add_notes",
+            mapOf("deck" to "MCP Test", "notes" to notes)
+        )
         assertNull(response.error)
         // 仅刷新失败（best-effort）→ 不判错
         assertFalse(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
@@ -1778,12 +2036,10 @@ class McpProtocolTest {
             mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q1", "Back" to "A1")),
             mapOf("noteTypeId" to basicId, "fields" to mapOf("Front" to "Q2", "Back" to "A2"))
         )
-        val response = parseResponse(handler.handleRequest(
-            buildRequest("tools/call", mapOf(
-                "name" to "add_notes",
-                "arguments" to mapOf("deck" to "批量新牌组", "notes" to notes)
-            ))
-        ))
+        val response = callToolWithConfirmation(
+            "add_notes",
+            mapOf("deck" to "批量新牌组", "notes" to notes)
+        )
         assertNull(response.error)
         assertFalse(response.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
         val json = Json.parseToJsonElement(
@@ -1883,6 +2139,27 @@ class McpProtocolTest {
         return listJson["noteTypes"]!!.jsonArray.first {
             it.jsonObject["name"]!!.jsonPrimitive.content == "Basic"
         }.jsonObject["id"]!!.jsonPrimitive.long
+    }
+
+    private fun callToolWithConfirmation(name: String, arguments: Map<String, Any>): JsonRpcResponse {
+        val preview = parseResponse(
+            handler.handleRequest(
+                buildRequest("tools/call", mapOf("name" to name, "arguments" to arguments))
+            )
+        )
+        assertNull(preview.error)
+        assertFalse(preview.result!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+        val previewJson = Json.parseToJsonElement(
+            preview.result!!.jsonObject["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
+        ).jsonObject
+        assertEquals("preview", previewJson["status"]!!.jsonPrimitive.content)
+        val token = previewJson["confirmationToken"]!!.jsonPrimitive.content
+        val confirmedArguments = arguments + ("confirmationToken" to token)
+        return parseResponse(
+            handler.handleRequest(
+                buildRequest("tools/call", mapOf("name" to name, "arguments" to confirmedArguments))
+            )
+        )
     }
 
     private fun assertPcNullSuccess(response: JsonRpcResponse) {

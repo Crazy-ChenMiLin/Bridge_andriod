@@ -75,6 +75,11 @@ AnkiDroid MCP Bridge APK
 
 ### AnkiRepository
 - 接口抽象，隔离 AnkiDroid API 实现
+- 安全装饰器：`SafeAnkiRepository`
+  - 生产环境由进程级 `AnkiRepositoryProvider` 统一提供，串行化所有修改操作。
+  - 修改前写入 PENDING 记录，成功后保存撤销快照；历史采用应用私有 JSON 文件并原子替换。
+  - 删除实现为移动到 `MCP::Trash`，操作标记与历史记录双重校验后才允许永久删除。
+  - UI 与前台 MCP 服务共享同一实例，避免并发操作造成历史顺序漂移。
 - 生产实现：AnkiDroidRepository（ContentProvider）
   - 直接基于**官方 `FlashCardsContract`**（已 vendored 到
     `app/src/main/java/com/ichi2/anki/FlashCardsContract.kt`，去除 `BuildConfig`/`Ease` 依赖，
@@ -84,17 +89,20 @@ AnkiDroid MCP Bridge APK
     `addNote` / `addNotes`。
   - `addNote` 在插入笔记后，将笔记产生的所有卡片移动到目标牌组
     （更新每张 card 的 `Card.DECK_ID`），与官方实现行为一致。
-  - **批量添加（`add_basic_notes`）**：通过单次 `ContentResolver.bulkInsert`
-    （等价官方 `AddContentApi.addNotes(modelId, deckId, fieldsList, tagsList)`）完成，
-    **不再循环调用 `insert`**。`bulkInsert` 仅返回写入行数，故批量结果的
-    `noteIdsAvailable=false`；返回结构含 `requested/submitted/succeeded/failed`，
-    负值视为整体失败（`BATCH_FAILED`），`succeeded < submitted` 标记 `PARTIAL_FAILURE`。
+  - **批量添加**：先完整预校验，再在同一仓库写锁内逐条调用单条插入路径。每条均取得
+    noteId、回读验证并直接写入目标牌组；返回结构含
+    `requested/submitted/succeeded/failed/noteIds/errors`。该方案以速度换取真实可验证性。
   - **权限检查**：`hasPermission()` 使用正式的
     `Context.checkPermission(READ_WRITE_DATABASE, Process.myPid(), Process.myUid())`
     （需在 `AndroidManifest.xml` 声明 `<uses-permission android:name="com.ichi2.anki.permission.READ_WRITE_DATABASE" />`）。
   - **初始化重试**：`withAnkiRetry` 仅对“集合尚未初始化”类异常重试一次（延迟 400ms）；
     权限不足 / AnkiDroid 未安装等错误不重试，直接上抛为业务异常。
 - 测试实现：FakeAnkiRepository（内存）
+
+### MutationConfirmationStore
+- 为批量修改、回收、撤销和永久删除生成 10 分钟有效的一次性 Token。
+- Token 与工具名、完整规范化参数、影响数量和目标绑定；参数变化、过期或复用均拒绝。
+- 首次调用仅返回预览并明确要求等待用户确认，不调用 AnkiRepository。
 
 ### TokenManager
 - 固定返回本机调试 Token `1356`

@@ -1,6 +1,6 @@
 # AnkiDroid MCP Bridge
 
-一个安装在 Android 手机上的本地 MCP Server APK，让 RakaHub 等支持 Streamable HTTP 的 MCP Client 通过本机 localhost 调用 MCP 工具，使用 AnkiDroid ContentProvider API 向 AnkiDroid 添加卡片。
+一个安装在 Android 手机上的本地 MCP Server APK，让 RakaHub 等支持 Streamable HTTP 的 MCP Client 通过本机 localhost 调用 MCP 工具，使用 AnkiDroid ContentProvider API 安全地创建、查询和管理卡片。
 
 ## 这个项目解决什么问题
 
@@ -42,13 +42,18 @@ AnkiDroid MCP Bridge APK
     │  │          ▼           │
     │  │  ┌────────────────┐  │
     │  │  │ Tool Registry  │  │
-    │  │  │ (9 tools)      │  │
+    │  │  │ (52 tools)     │  │
     │  │  └───────┬────────┘  │
     │  └──────────┼───────────┘
     │             ▼
     │  ┌──────────────────────┐
-    │  │  AnkiDroidRepository │
-    │  │  (ContentProvider)   │
+    │  │ SafeAnkiRepository   │
+    │  │ history/undo/trash   │
+    │  └──────────┬───────────┘
+    │             ▼
+    │  ┌──────────────────────┐
+    │  │ AnkiDroidRepository  │
+    │  │ (ContentProvider)    │
     │  └──────────┬───────────┘
     │             │
     ▼             ▼
@@ -57,6 +62,15 @@ AnkiDroid ContentProvider
 ```
 
 ## 更新日志
+
+### v0.3.0 — 操作记录、撤销、回收站与批量确认
+
+- **统一操作记录**：添加、字段编辑、标签修改、移动和删除均写入应用私有历史；普通历史保留最近 100 条，仍在回收区的有效记录会额外保留；记录列表不返回卡片正文。
+- **撤销最近操作**：`undo_last_operation` 可恢复最近一次可逆的添加、字段编辑、标签修改、卡片移动或回收操作，执行前会先返回预览。
+- **安全删除**：`delete_notes` / `deleteNotes` 默认把笔记的全部卡片移入 `MCP::Trash`，保留原牌组、原标签与暂停状态；撤销后精确恢复。
+- **永久删除隔离**：`permanently_delete_notes` 只接受由本桥接真实移入回收区且仍在回收区的笔记，必须二次确认，成功后不可撤销。
+- **批量确认**：批量添加、批量标签、批量移动与批量暂停首次调用只返回影响数量和目标；AI 必须展示预览、等待用户明确确认，再用一次性 Token 执行。参数变化、Token 过期或重复使用都会被拒绝。
+- **防绕过**：`multi` 仅允许读取操作，修改操作必须直接调用对应工具完成预览与确认。
 
 ### v0.2.3 — 使用固定本机 Token 并移除旧刷新入口
 
@@ -120,7 +134,7 @@ AnkiDroid ContentProvider
 | Android 系统 | 8.0（API 26）及以上 |
 | MCP 客户端 | 支持 Streamable HTTP（如 RakaHub），与本机同进程/同设备 |
 | 传输 | 仅 `http://127.0.0.1`（localhost），不支持 `https`、不支持 `0.0.0.0` |
-| 最低应用版本 | v0.2.3 |
+| 最低应用版本 | v0.3.0 |
 
 ### 2. 安装本 APK
 
@@ -190,7 +204,7 @@ AnkiDroid ContentProvider
 
 ## MCP 工具
 
-共 9 个工具。基础连接/牌组工具 3 个、Basic 写入工具 2 个（保留兼容）、v0.2.0 新增通用笔记类型工具 4 个。
+共 52 个工具：13 个安卓版原生工具，以及 39 个可由 AnkiDroid 公开 API 真实实现的 PC/AnkiConnect 兼容别名。无法可靠实现的 PC 能力不会伪装成功。
 
 | 工具名 | 功能 |
 |--------|------|
@@ -198,11 +212,15 @@ AnkiDroid ContentProvider
 | `list_decks` | 列出所有牌组 |
 | `ensure_deck` | 确保牌组存在（自动创建） |
 | `add_basic_note` | 添加单张 Basic 卡片（Front/Back） |
-| `add_basic_notes` | 批量添加 Basic 卡片（最多 100 张），返回 `requested/submitted/succeeded/failed`；批量路径下 `noteIdsAvailable=false`（不返回单个 noteId） |
+| `add_basic_notes` | 批量添加 Basic 卡片（最多 100 张）；首次调用返回预览，确认后逐条写入并返回可验证的 note ID |
 | `list_note_types` | 列出本机全部笔记类型（Note Type / Model），含 ID、名称、有序字段、类型（normal/cloze/unknown）与卡片模板数量 |
 | `get_note_type` | 获取指定 `noteTypeId` 的完整详情：有序字段、类型、CSS（可能为空）、卡片模板（正面/背面，可能为空列表） |
 | `add_note` | 按指定 `noteTypeId` 写入一张**任意字段**笔记；`deck` 不可为空（空值返回 `DECK_NAME_EMPTY`），不存在时自动创建；字段名需与 `list_note_types`/`get_note_type` 一致；未知字段/全空会被拒绝；写入后回读验证持久化并通知 AnkiDroid 本地刷新；返回含 `deckId`/`deckCreated` |
-| `add_notes` | 批量按任意笔记类型写入多张笔记（最多 100 张），每条可独立指定 `noteTypeId`/`fields`/`tags`；共享同一 `deck`（`deck` 为空返回 `DECK_NAME_EMPTY`，非空则自动创建）；返回 `requested/submitted/succeeded/failed/errors`、`persisted`/`refreshNotified` 及 `deckId`/`deckCreated` |
+| `add_notes` | 批量按任意笔记类型写入（最多 100 张）；首次调用返回影响数量和目标牌组，确认后逐条写入、回读验证并返回 note ID |
+| `delete_notes` | 预览后把指定笔记移入 `MCP::Trash`；不是永久删除，原牌组、标签和暂停状态可恢复 |
+| `list_operations` | 列出最近操作的类型、状态、影响数量和 ID，不返回卡片正文 |
+| `undo_last_operation` | 预览并撤销最近一次可逆操作 |
+| `permanently_delete_notes` | 对已由本桥接移入回收区的笔记执行永久删除；需再次确认且不可撤销 |
 
 > **旧工具保留**：`add_basic_note` / `add_basic_notes` 继续可用，内部已复用通用写入链路（写入 / 卡片移组 / 回读验证 / 刷新通知）。
 
@@ -211,7 +229,7 @@ AnkiDroid ContentProvider
 | 字段 | 含义 |
 |------|------|
 | `success` | 单张：是否写入成功；批量：整体是否进入批量插入 |
-| `noteId` | 单张成功时的 noteId；批量恒为 `null`（批量插入不返回单个 ID） |
+| `noteId` / `noteIds` | 单张成功返回一个 noteId；批量返回每条真实写入且通过回读验证的 noteId |
 | `persisted` | 写入后回读验证是否成功（数据已落库可读回）。`persisted=false` 表示写入未通过验证 |
 | `refreshNotified` | 是否已发送本地数据变更通知（`ContentResolver.notifyChange`）。**不代表 AnkiWeb 云同步** |
 | `failed` / `errors` | 批量：失败数与每条失败的原始下标 `index` + 错误码 `code` |
@@ -275,30 +293,35 @@ AnkiWeb 云同步仍由 **AnkiDroid 自身的自动同步或手动同步**负责
 
 代码定义见 `app/src/main/java/xyz/chenmilin/ankimcpbridge/anki/PresetNoteTypes.kt`（含建议的正面/背面模板，仅作文档与手动创建参考）。
 
-## 批量添加的 Note ID 限制
+## 批量操作与确认
 
-`add_basic_notes` 使用官方的批量插入语义（等价 `AddContentApi.addNotes`）：一次性
-`bulkInsert` 插入全部通过预校验的卡片，而非循环单条插入。
+批量写入现在走已经过真机验证的单条 ContentProvider 写入路径，由服务端串行组成一批。这样每条都能拿到 noteId、回读确认持久化并精确落入目标牌组；整批也会形成一条可撤销的操作记录。
 
-由于 `bulkInsert` 只返回写入行数、不返回单个 noteId，批量结果的 `noteIds` 恒为空、
-`noteIdsAvailable` 恒为 `false`。这意味着：
+所有批量修改遵循两步流程：
 
-- 批量写入的卡片会进入 AnkiDroid **默认牌组**（应用会 best-effort 将本次写入的卡片移动到
-  目标 `deck`，但无法 100% 保证每张都落在指定牌组）。
-- 若需要精确控制牌组、或需要拿到 noteId，请使用 `add_basic_note`（单张）。
+1. 首次调用返回 `status=preview`、`affectedCount`、`target`、`confirmationToken`，此时不会修改 AnkiDroid。
+2. AI 把预览展示给用户并等待明确确认，再用完全相同的参数附带该 Token 调用一次。Token 仅可使用一次，10 分钟后过期；参数改变必须重新预览。
 
 返回结构示例：
 
 ```json
-{ "requested": 10, "submitted": 9, "succeeded": 9, "failed": 1,
-  "noteIds": [], "noteIdsAvailable": false,
-  "errors": [ { "index": 1, "code": "INVALID_FRONT", "message": "..." } ] }
+{
+  "status": "preview",
+  "requiresUserConfirmation": true,
+  "affectedCount": 10,
+  "target": "Java面试",
+  "confirmationToken": "..."
+}
 ```
 
-- `submitted`：通过预校验、真正交给批量插入的卡片数（按 `noteTypeId` 分组后逐模型插入）。
-- `failed`：失败数，`failed = requested - succeeded`（含预校验未通过与各模型插入未成功的部分）。
-- `isError`：当 `failed > 0`、存在任意错误（含预校验错误）、或写入成功但持久化验证失败时为 `true`；仅 `refreshNotified=false` 不会单独判错。
-- `errors[].index`：对应**原始请求下标**的失败项便于定位；模型级插入错误（整组失败 / 部分失败）使用 `index = -1`。
+确认执行后的批量写入结果包含 `requested/submitted/succeeded/failed`、真实 `noteIds`、`persisted` 与逐项错误下标。若中途失败，PC 兼容 `addNotes` 会回滚本批次已写入的笔记；原生批量接口会准确报告成功项，并可通过操作记录撤销。
+
+## 删除与回退
+
+- `delete_notes` / `deleteNotes` 永远先预览，确认后只移入 `MCP::Trash`，不会直接永久删除。
+- 回收时会附加内部标记标签；原标签和暂停状态不变。`undo_last_operation` 会去掉内部标记并恢复每张卡片原来的牌组。
+- `permanently_delete_notes` 只有在操作历史能证明该笔记由本桥接回收、且其全部卡片仍位于 `MCP::Trash` 时才允许执行。
+- 操作历史保存在应用私有目录；工具最多展示最近 100 条，仍用于验证回收区的记录不会被普通历史清理。清除应用数据或卸载应用会清除历史，因此也会失去对应撤销依据。
 
 ## 权限模型
 

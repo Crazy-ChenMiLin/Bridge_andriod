@@ -24,24 +24,20 @@ import kotlinx.coroutines.withContext
  * 设计要点（v0.1.1 修复）：
  * 1. **权限检查**：[hasPermission] 使用正式的 [Context.checkPermission]，校验本应用是否持有
  *    AnkiDroid 的 `READ_WRITE_DATABASE` 权限（该权限需在 AndroidManifest 中声明）。
- * 2. **批量插入**：[addBasicNotes] 通过单次 [ContentResolver.bulkInsert] 完成（等价官方
- *    `AddContentApi.addNotes(modelId, deckId, fieldsList, tagsList)`），不再循环调用
- *    `contentResolver.insert`。由于 [bulkInsert] 只返回写入行数、不返回单个 noteId，
- *    批量结果中 [BatchAddResult.noteIdsAvailable] 恒为 false。
+ * 2. **可验证批量写入**：[addBasicNotes] / [addNotes] 在同一写锁内逐条插入，获取真实 noteId，
+ *    移入目标牌组并回读验证。该路径牺牲部分吞吐量，换取可核验、可记录、可撤销的结果。
  * 3. **初始化重试**：首次访问 ContentProvider 时 AnkiDroid 集合可能尚未就绪而抛异常。对此类
  *    “初始化”异常仅在 [withAnkiRetry] 中重试一次（延迟 [INIT_RETRY_DELAY_MS]）；权限不足、
  *    AnkiDroid 未安装等错误**不重试**，直接上抛为业务异常。
- * 4. **卡片移组**：笔记插入后卡片默认进入“默认牌组”。单条路径直接拿到 noteId 后移动卡片；
- *    批量路径在 [Mutex] 保护下，**按 noteTypeId 分组**逐模型 `bulkInsert`，并仅移动各模型
- *    **实际插入成功**的数量（按 `_id DESC`），确保 `deck` 参数语义成立且不会误移写入前的旧卡片。
- *    [failed] 统一为 `requested - succeeded`（覆盖全部预校验失败的情况）。
+ * 4. **卡片移组**：每条插入拿到 noteId 后立刻移动该笔记产生的全部卡片，避免按“最新 N 条”
+ *    猜测归属。[failed] 统一为 `requested - succeeded`（覆盖全部预校验失败的情况）。
  *
  * 不依赖任何额外 JAR；Authority 固定为 `com.ichi2.anki.flashcards`。
  */
 class AnkiDroidRepository(context: Context) : AnkiRepository {
 
     private val appContext = context.applicationContext
-    /** 串行化所有“插入笔记 + 移动卡片”操作，保证批量路径的“最新 N 张”查询准确。 */
+    /** 串行化所有“插入笔记 + 移动卡片”操作，避免不同批次交错。 */
     private val addMutex = Mutex()
     private val logRepo = AppLogRepository.instance
 
@@ -131,7 +127,13 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
                     tags = request.tags
                 )
             )
-            AddNoteResult(success = generic.success, noteId = generic.noteId, deck = generic.deck)
+            AddNoteResult(
+                success = generic.success,
+                noteId = generic.noteId,
+                deck = generic.deck,
+                persisted = generic.persisted,
+                refreshNotified = generic.refreshNotified
+            )
         }
 
     override suspend fun addBasicNotes(request: AddBasicNotesRequest): BatchAddResult =
@@ -286,17 +288,18 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
             // 字段映射错误（未知字段 / 歧义 / 全空）直接抛出，由工具层转为带错误码的业务错误（isError=true）。
             val tags = request.tags.map { it.trim() }.filter { it.isNotBlank() }.distinct()
             val fieldValues = mapNoteFields(orderedFields, request.fields).toList()
-            val noteId = addGenericNoteRow(noteTypeId, deck.id, fieldValues, tags)
+            val created = addGenericNoteRow(noteTypeId, deck.id, fieldValues, tags)
                 ?: return@withContext AddGenericNoteResult(
                     success = false, noteId = null, deck = deck.name,
                     noteTypeId = noteTypeId, persisted = false, refreshNotified = false,
                     deckId = deck.id, deckCreated = deck.created
                 ).also { logRepoWarn("插入笔记失败: $noteTypeId") }
 
+            val noteId = created.noteId
             logRepo.info("Note 插入成功: noteId=$noteId")
 
-            // 写入后回读验证持久化（≤3 次重试，间隔 150ms）
-            val persisted = verifyNotePersisted(noteId, noteTypeId, fieldValues)
+            // 字段和目标牌组均通过回读才算持久化成功。
+            val persisted = created.cardsInTargetDeck && verifyNotePersisted(noteId, noteTypeId, fieldValues)
             if (persisted) {
                 logRepo.info("Note 回读验证成功: noteId=$noteId")
             } else {
@@ -663,18 +666,30 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
 
             return@withContext addMutex.withLock {
                 val noteIds = mutableListOf<Long>()
+                val createdNoteIds = mutableListOf<Long>()
                 val writeErrors = mutableListOf<BatchError>()
                 var persisted = true
 
                 validPlans.forEach { plan ->
-                    val noteId = addGenericNoteRow(plan.noteTypeId, deck.id, plan.fields, plan.tags)
-                    if (noteId == null) {
+                    val created = addGenericNoteRow(plan.noteTypeId, deck.id, plan.fields, plan.tags)
+                    if (created == null) {
                         persisted = false
                         writeErrors.add(BatchError(plan.index, AnkiErrors.ADD_NOTE_FAILED, "notes[${plan.index}] write failed"))
                         return@forEach
                     }
+                    val noteId = created.noteId
+                    createdNoteIds.add(noteId)
 
-                    if (verifyNotePersisted(noteId, plan.noteTypeId, plan.fields)) {
+                    if (!created.cardsInTargetDeck) {
+                        persisted = false
+                        writeErrors.add(
+                            BatchError(
+                                plan.index,
+                                AnkiErrors.DECK_OPERATION_FAILED,
+                                "notes[${plan.index}] noteId=$noteId was created but its cards were not verified in the target deck"
+                            )
+                        )
+                    } else if (verifyNotePersisted(noteId, plan.noteTypeId, plan.fields)) {
                         noteIds.add(noteId)
                     } else {
                         persisted = false
@@ -688,7 +703,7 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
                     }
                 }
 
-                val refreshNotified = if (noteIds.isNotEmpty()) notifyAnkiChanged() else false
+                val refreshNotified = if (createdNoteIds.isNotEmpty()) notifyAnkiChanged() else false
                 val succeeded = noteIds.size
                 BatchAddGenericResult(
                     requested = requested,
@@ -696,6 +711,7 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
                     succeeded = succeeded,
                     failed = calculateBatchFailed(requested, succeeded),
                     noteIds = noteIds,
+                    createdNoteIds = createdNoteIds,
                     noteIdsAvailable = true,
                     errors = errors + writeErrors,
                     persisted = succeeded > 0 && persisted,
@@ -709,18 +725,25 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
     // ── 通用写入辅助 ──
 
     /** 插入一条通用笔记（按笔记类型字段顺序），返回 noteId。 */
-    private fun addGenericNoteRow(
+    private data class CreatedNoteRow(val noteId: Long, val cardsInTargetDeck: Boolean)
+
+    private suspend fun addGenericNoteRow(
         modelId: Long,
         deckId: Long,
         fields: List<String>,
         tags: List<String>
-    ): Long? {
+    ): CreatedNoteRow? {
         val values = buildGenericValues(modelId, fields, tags)
         val newNoteUri = appContext.contentResolver.insert(FlashCardsContract.Note.CONTENT_URI, values)
             ?: return null
         val noteId = newNoteUri.lastPathSegment?.toLongOrNull() ?: return null
-        moveNoteCardsToDeck(noteId, deckId)
-        return noteId
+        val cardsInTargetDeck = try {
+            moveNoteCardsToDeck(noteId, deckId)
+        } catch (e: Exception) {
+            logRepoWarn("Card deck verification failed for noteId=$noteId: ${e.message}")
+            false
+        }
+        return CreatedNoteRow(noteId, cardsInTargetDeck)
     }
 
     private suspend fun readNoteInfo(noteId: Long): AnkiNoteInfo? {
@@ -930,34 +953,6 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
     }
 
     /**
-     * 批量路径的持久化验证（best-effort）：对每个实际插入的模型，查询 ContentProvider 能读回的
-     * 最新笔记数量是否 >= 该模型实际插入数量。不依赖“计划数量”或“全局总插入数”。
-     */
-    private fun verifyRecentNotesPersisted(insertedByModel: Map<Long, Int>): Boolean {
-        if (insertedByModel.isEmpty()) return false
-        val readCounts = mutableMapOf<Long, Int>()
-        for ((modelId, expectedCount) in insertedByModel) {
-            if (expectedCount <= 0) continue
-            var found = 0
-            appContext.contentResolver.query(
-                FlashCardsContract.Note.CONTENT_URI,
-                arrayOf(FlashCardsContract.Note._ID, FlashCardsContract.Note.MID),
-                "${FlashCardsContract.Note.MID} = ?",
-                arrayOf(modelId.toString()),
-                "${FlashCardsContract.Note._ID} DESC"
-            )?.use { cursor ->
-                val midIdx = cursor.getColumnIndexOrThrow(FlashCardsContract.Note.MID)
-                while (cursor.moveToNext() && found < expectedCount) {
-                    val mid = cursor.getLong(midIdx)
-                    if (mid == modelId) found++
-                }
-            } ?: return false
-            readCounts[modelId] = found
-        }
-        return checkBatchPersisted(insertedByModel, readCounts)
-    }
-
-    /**
      * 本地刷新通知：通过 [android.content.ContentResolver.notifyChange] 通知 AnkiDroid 数据变化。
      * 仅使用官方 [FlashCardsContract] 中真实存在的 URI。
      * 注意：这是本地数据变更通知，不是 AnkiWeb 云同步。
@@ -1021,18 +1016,29 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
             // Use the verified single-note insert path so batch output has real note IDs.
             addMutex.withLock {
                 val noteIds = mutableListOf<Long>()
+                val createdNoteIds = mutableListOf<Long>()
                 val writeErrors = mutableListOf<BatchError>()
 
                 validNotes.forEach { (index, note) ->
                     val fields = listOf(note.front, note.back)
                     val tags = note.tags.map { it.trim() }.filter { it.isNotBlank() }.distinct()
-                    val noteId = addGenericNoteRow(modelId, deck.id, fields, tags)
-                    if (noteId == null) {
+                    val created = addGenericNoteRow(modelId, deck.id, fields, tags)
+                    if (created == null) {
                         writeErrors.add(BatchError(index, AnkiErrors.ADD_NOTE_FAILED, "notes[$index] write failed"))
                         return@forEach
                     }
+                    val noteId = created.noteId
+                    createdNoteIds.add(noteId)
 
-                    if (verifyNotePersisted(noteId, modelId, fields)) {
+                    if (!created.cardsInTargetDeck) {
+                        writeErrors.add(
+                            BatchError(
+                                index,
+                                AnkiErrors.DECK_OPERATION_FAILED,
+                                "notes[$index] noteId=$noteId was created but its cards were not verified in the target deck"
+                            )
+                        )
+                    } else if (verifyNotePersisted(noteId, modelId, fields)) {
                         noteIds.add(noteId)
                     } else {
                         writeErrors.add(
@@ -1046,15 +1052,18 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
                 }
 
                 val succeeded = noteIds.size
-                if (noteIds.isNotEmpty()) notifyAnkiChanged()
+                val refreshNotified = if (createdNoteIds.isNotEmpty()) notifyAnkiChanged() else false
                 return@withLock BatchAddResult(
                     requested = request.notes.size,
                     submitted = submitted,
                     succeeded = succeeded,
                     failed = calculateBatchFailed(request.notes.size, succeeded),
                     noteIds = noteIds,
+                    createdNoteIds = createdNoteIds,
                     noteIdsAvailable = true,
-                    errors = errors + writeErrors
+                    errors = errors + writeErrors,
+                    persisted = succeeded > 0 && writeErrors.isEmpty(),
+                    refreshNotified = refreshNotified
                 )
             }
         }
@@ -1136,54 +1145,46 @@ class AnkiDroidRepository(context: Context) : AnkiRepository {
         return AnkiModelResolver.createBasicModel(appContext, name)
     }
 
-    /** 构造一条 Basic 笔记的 ContentValues（front/back 以 [FIELD_SEPARATOR] 连接）。 */
-    private fun buildNoteValues(modelId: Long, note: SingleNoteRequest): ContentValues {
-        return ContentValues().apply {
-            put(FlashCardsContract.Note.MID, modelId)
-            put(FlashCardsContract.Note.FLDS, arrayOf(note.front, note.back).joinToString(FIELD_SEPARATOR))
-            if (note.tags.isNotEmpty()) {
-                put(FlashCardsContract.Note.TAGS, note.tags.joinToString(" "))
+    private data class NoteCardRef(val uri: Uri, val deckId: Long?)
+
+    /** 将某条笔记产生的所有卡片移动到目标牌组，并回读验证。 */
+    private suspend fun moveNoteCardsToDeck(noteId: Long, deckId: Long): Boolean {
+        repeat(3) { attempt ->
+            val cards = readNoteCardRefs(noteId)
+            if (cards.isNotEmpty()) {
+                cards.filter { it.deckId != deckId }.forEach { card ->
+                    val cardValues = ContentValues().apply {
+                        put(FlashCardsContract.Card.DECK_ID, deckId)
+                    }
+                    appContext.contentResolver.update(card.uri, cardValues, null, null)
+                }
+                val verified = readNoteCardRefs(noteId)
+                if (verified.isNotEmpty() && verified.all { it.deckId == deckId }) return true
             }
+            if (attempt < 2) delay(150)
         }
+        return false
     }
 
-    /** 将某条笔记产生的所有卡片移动到目标牌组。 */
-    private fun moveNoteCardsToDeck(noteId: Long, deckId: Long) {
+    private fun readNoteCardRefs(noteId: Long): List<NoteCardRef> {
         val newNoteUri = Uri.withAppendedPath(FlashCardsContract.Note.CONTENT_URI, noteId.toString())
         val cardsUri = Uri.withAppendedPath(newNoteUri, "cards")
-        appContext.contentResolver.query(cardsUri, null, null, null, null)?.use { cardsCursor ->
+        return appContext.contentResolver.query(cardsUri, null, null, null, null)?.use { cardsCursor ->
             val ordIdx = cardsCursor.getColumnIndexOrThrow(FlashCardsContract.Card.CARD_ORD)
+            val deckIdx = cardsCursor.getColumnIndex(FlashCardsContract.Card.DECK_ID)
+            val cards = mutableListOf<NoteCardRef>()
             while (cardsCursor.moveToNext()) {
                 val ord = cardsCursor.getString(ordIdx) ?: continue
                 val cardUri = Uri.withAppendedPath(cardsUri, ord)
-                val cardValues = ContentValues().apply {
-                    put(FlashCardsContract.Card.DECK_ID, deckId)
+                val currentDeckId = if (deckIdx >= 0 && !cardsCursor.isNull(deckIdx)) {
+                    cardsCursor.getLong(deckIdx)
+                } else {
+                    null
                 }
-                appContext.contentResolver.update(cardUri, cardValues, null, null)
+                cards.add(NoteCardRef(cardUri, currentDeckId))
             }
-        }
-    }
-
-    /**
-     * 批量路径下的卡片移组：取 [modelId] 下最新 [count] 张笔记（按 `_id DESC`），
-     * 把它们的卡片移动到 [deckId]。在 [addMutex] 保护下调用，保证“最新 N 张”即本次批量写入。
-     */
-    private fun moveRecentNotesToDeck(modelId: Long, count: Int, deckId: Long) {
-        if (count <= 0) return
-        val selection = "${FlashCardsContract.Note.MID} = ?"
-        val selectionArgs = arrayOf(modelId.toString())
-        appContext.contentResolver.query(
-            FlashCardsContract.Note.CONTENT_URI, null, selection, selectionArgs,
-            "${FlashCardsContract.Note._ID} DESC"
-        )?.use { cursor ->
-            val idIdx = cursor.getColumnIndexOrThrow(FlashCardsContract.Note._ID)
-            var taken = 0
-            while (cursor.moveToNext() && taken < count) {
-                val noteId = cursor.getLong(idIdx)
-                moveNoteCardsToDeck(noteId, deckId)
-                taken++
-            }
-        }
+            cards
+        } ?: emptyList()
     }
 
     // ───────────────────────────────────────────────────────────

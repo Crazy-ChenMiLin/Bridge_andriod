@@ -48,7 +48,7 @@ data class McpInitializeResult(
     val serverInfo: JsonObject = JsonObject(
         mapOf(
             "name" to JsonPrimitive("ankidroid-mcp-bridge"),
-            "version" to JsonPrimitive("0.2.2")
+            "version" to JsonPrimitive("0.3.0")
         )
     )
 )
@@ -111,5 +111,8 @@ object BusinessErrorCodes {
     const val TOOL_NOT_FOUND = "TOOL_NOT_FOUND"
     const val PORT_IN_USE = "PORT_IN_USE"
     const val SERVER_NOT_RUNNING = "SERVER_NOT_RUNNING"
+    const val CONFIRMATION_INVALID = "CONFIRMATION_INVALID"
+    const val NOTHING_TO_UNDO = "NOTHING_TO_UNDO"
+    const val OPERATION_NOT_REVERSIBLE = "OPERATION_NOT_REVERSIBLE"
     const val INTERNAL_ERROR = "INTERNAL_ERROR"
 }

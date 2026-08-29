@@ -79,10 +79,15 @@ class AddBasicNoteTool(private val ankiRepository: AnkiRepository) : McpTool {
                 mapOf(
                     "success" to JsonPrimitive(result.success),
                     "noteId" to (result.noteId?.let { JsonPrimitive(it) } ?: JsonNull),
-                    "deck" to JsonPrimitive(result.deck)
+                    "deck" to JsonPrimitive(result.deck),
+                    "persisted" to JsonPrimitive(result.persisted),
+                    "refreshNotified" to JsonPrimitive(result.refreshNotified)
                 )
             )
-            McpToolCallResult(content = listOf(McpToolContent(text = json.toString())))
+            McpToolCallResult(
+                content = listOf(McpToolContent(text = json.toString())),
+                isError = !result.success || !result.persisted
+            )
         } catch (e: AnkiDroidNotInstalledException) {
             businessError(BusinessErrorCodes.ANKIDROID_NOT_INSTALLED, e.message ?: "AnkiDroid 未安装")
         } catch (e: AnkiPermissionDeniedException) {

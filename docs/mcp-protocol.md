@@ -88,11 +88,21 @@ JSON-RPC error（见下表）。批量添加中部分失败时，整体结果 `i
 | INVALID_FRONT | front 无效 |
 | INVALID_BACK | back 无效 |
 | BATCH_TOO_LARGE | 批量操作过大 |
+| CONFIRMATION_INVALID | 确认 Token 缺失、过期、已使用或与当前参数不匹配 |
+| NOTHING_TO_UNDO | 没有可撤销的操作 |
+| OPERATION_NOT_REVERSIBLE | 操作不允许撤销，或永久删除条件不成立 |
 | UNAUTHORIZED | 未授权 |
 | TOOL_NOT_FOUND | 工具未找到 |
 | PORT_IN_USE | 端口占用 |
 | SERVER_NOT_RUNNING | 服务未运行 |
 | INTERNAL_ERROR | 内部错误 |
+
+## 修改确认流程
+
+批量修改、回收、撤销和永久删除采用两次 `tools/call`：首次返回
+`status=preview`、`affectedCount`、`target` 和一次性 `confirmationToken`，且不修改数据。
+客户端应向用户展示预览并等待明确确认，再用完全相同的参数附带 Token 调用第二次。
+Token 有效期 10 分钟，只能使用一次，并与规范化后的完整请求参数绑定。
 
 ## 初始化流程
 

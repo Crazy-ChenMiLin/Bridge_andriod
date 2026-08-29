@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import xyz.chenmilin.ankimcpbridge.anki.AnkiDroidRepository
+import xyz.chenmilin.ankimcpbridge.anki.AnkiRepositoryProvider
 import xyz.chenmilin.ankimcpbridge.config.AppConfigRepository
 import xyz.chenmilin.ankimcpbridge.config.BridgeAuthConfig
 import xyz.chenmilin.ankimcpbridge.config.TokenManager
@@ -20,7 +21,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val configRepo = AppConfigRepository(app)
     val tokenManager = TokenManager(app)
     private val logRepo = AppLogRepository.instance
-    private val ankiRepo = AnkiDroidRepository(app)
+    private val ankiRepo = AnkiRepositoryProvider.get(app)
 
     private val _uiState = MutableStateFlow(UiState())
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()

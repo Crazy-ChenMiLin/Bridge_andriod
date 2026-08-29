@@ -18,7 +18,9 @@ data class AddBasicNoteRequest(
 data class AddNoteResult(
     val success: Boolean,
     val noteId: Long?,
-    val deck: String
+    val deck: String,
+    val persisted: Boolean = success,
+    val refreshNotified: Boolean = false
 )
 
 data class AddBasicNotesRequest(
@@ -37,15 +39,15 @@ data class SingleNoteRequest(
  *
  * 字段含义：
  * - [requested]：请求中的卡片总数。
- * - [submitted]：通过预校验、真正交给批量插入（`bulkInsert`，等价官方 `AddContentApi.addNotes`）的卡片数。
- * - [succeeded]：实际插入成功的卡片数（[bulkInsert] 返回值）。
- * - [failed]：失败卡片数（[requested] - [succeeded]），包含预校验未通过与批量插入未写入的部分。
- * - [noteIds]：成功卡片的 noteId 列表。批量路径下 [bulkInsert] 不返回单个 noteId，因此恒为空。
- * - [noteIdsAvailable]：是否能信赖 [noteIds]。批量路径恒为 false（无法从批量插入取回 noteId，
- *   也就无法把卡片移动到指定牌组，这是官方批量 API 的固有限制）。
+ * - [submitted]：通过预校验、真正进入逐条写入流程的卡片数。
+ * - [succeeded]：写入后通过回读验证的卡片数。
+ * - [failed]：失败卡片数（[requested] - [succeeded]），包含预校验与写入/回读失败。
+ * - [noteIds]：通过回读验证的 noteId 列表。
+ * - [createdNoteIds]：ContentProvider 已返回的全部 noteId，包含尚未通过回读验证的行，供安全层记录和回退。
+ * - [noteIdsAvailable]：是否能信赖 [noteIds]；当前逐条写入路径在有提交项时为 true。
  * - [errors]：每条失败对应的错误，[BatchError.index] 指向**原始请求下标**，便于调用方回映射。
  *
- * 示例：`{ "requested": 10, "submitted": 9, "succeeded": 9, "failed": 1, "noteIds": [], "noteIdsAvailable": false, "errors": [...] }`
+ * 示例：`{ "requested": 10, "submitted": 9, "succeeded": 9, "failed": 1, "noteIds": [1,2], "noteIdsAvailable": true, "errors": [...] }`
  */
 data class BatchAddResult(
     val requested: Int,
@@ -53,8 +55,11 @@ data class BatchAddResult(
     val succeeded: Int,
     val failed: Int,
     val noteIds: List<Long> = emptyList(),
+    val createdNoteIds: List<Long> = noteIds,
     val noteIdsAvailable: Boolean = false,
-    val errors: List<BatchError>
+    val errors: List<BatchError>,
+    val persisted: Boolean = succeeded > 0 && failed == 0,
+    val refreshNotified: Boolean = false
 )
 
 data class BatchError(
@@ -202,7 +207,8 @@ internal data class GenericPlan(
 /**
  * 批量通用写入结果。字段语义对齐 [BatchAddResult]：
  * - [requested]/[submitted]/[succeeded]/[failed]：请求/通过预校验/插入成功/失败数；
- * - [noteIds]/[noteIdsAvailable]：批量插入不返回单个 noteId，故恒空、恒 false；
+ * - [noteIds]/[noteIdsAvailable]：逐条写入并回读验证成功的 noteId；
+ * - [createdNoteIds]：底层已创建的全部 noteId，用于记录和回退未验证成功的行；
  * - [errors]：每条失败带**原始下标**与原因；
  * - [persisted]：是否对成功插入的笔记完成回读验证；
  * - [refreshNotified]：是否已发送本地数据变更通知；
@@ -215,6 +221,7 @@ data class BatchAddGenericResult(
     val succeeded: Int,
     val failed: Int,
     val noteIds: List<Long> = emptyList(),
+    val createdNoteIds: List<Long> = noteIds,
     val noteIdsAvailable: Boolean = false,
     val errors: List<BatchError>,
     val persisted: Boolean = false,

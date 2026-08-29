@@ -3,18 +3,14 @@ package xyz.chenmilin.ankimcpbridge.anki
 /**
  * 通用批量写入的纯函数协调器（v0.2.1）。
  *
- * 设计目标：把“分组 / 数量汇总 / 移组数量决策 / 失败统计”从真实 [AnkiDroidRepository]
- * 与 [FakeAnkiRepository] 中抽离出来，做成**不依赖真实 ContentResolver**、可被单元测试
- * 直接覆盖的逻辑。真实实现用 [android.content.ContentValues] 作为值类型 `T`，测试可用任意
- * 普通类型（如 `String`）作为 `T`，从而绕开 Android 框架依赖。
- *
- * 这些函数同时被真实实现与 Fake 实现调用，避免“测试通过但真实设备逻辑仍错”的语义漂移。
+ * 这组纯函数保留用于 Fake 仓库的分组失败模拟和旧边界回归测试。生产仓库自 v0.3.0 起
+ * 使用逐条可验证写入，不再依赖批量返回数量推断 noteId。
  */
 
 /**
  * 单个笔记类型（model）的批量写入计划。
  *
- * @param T 值类型：真实实现为 [android.content.ContentValues]，测试可用任意类型。
+ * @param T Fake/测试使用的任意值类型。
  * @param noteTypeId 笔记类型 ID
  * @param values 该模型下待插入的条目（已构造好 ContentValues）
  * @param originalIndexes 这些条目对应的**原始请求下标**，仅用于日志记录/调试
@@ -40,14 +36,13 @@ internal data class BatchInsertSummary(
  *
  * 流程：
  * 1. 遍历 [groups] 中每个模型；
- * 2. 调用可注入的 [insert] 函数（真实实现 = 一次 `bulkInsert`，Fake = 内存写入）拿到返回值；
+ * 2. 调用可注入的 [insert] 模拟函数拿到返回值；
  * 3. [insert] 返回 `< 0` 视为**整组插入失败**（该模型贡献 0 条，记 [AnkiErrors.BATCH_FAILED]）；
  * 4. `0 <= 结果 < values.size` 视为**部分失败**（记 [AnkiErrors.PARTIAL_FAILURE]，并带计划/成功数量）；
  * 5. 某个模型失败**不会**阻断其他模型；
  * 6. 返回各模型实际插入数量与插入级错误。
  *
- * 注意：实际“移动卡片到牌组”由调用方依据 [BatchInsertSummary.insertedByModel] 完成，
- * 即每个模型只移动自己**实际插入**的数量，避免误移写入前的旧卡片。
+ * 该函数不参与生产 ContentProvider 写入。
  */
 internal fun <T> executeBatchInsert(
     groups: Map<Long, ModelBatchPlan<T>>,
@@ -64,7 +59,7 @@ internal fun <T> executeBatchInsert(
             insertErrors.add(
                 BatchError(
                     -1, AnkiErrors.BATCH_FAILED,
-                    "noteTypeId=$noteTypeId：批量插入失败（bulkInsert 返回 $raw）"
+                    "noteTypeId=$noteTypeId：批量写入模拟失败（返回 $raw）"
                 )
             )
             continue

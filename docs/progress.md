@@ -34,6 +34,16 @@
 - [x] ensure_deck
 - [x] add_basic_note
 - [x] add_basic_notes (批量，最多 100 张)
+- [x] 任意笔记类型读写、PC/AnkiConnect 兼容工具（共 52 个工具）
+
+### 阶段 4.1：操作安全（v0.3.0）
+- [x] 添加、字段编辑、标签、移动和删除统一操作记录（普通历史 100 条，活动回收记录额外保留）
+- [x] 撤销最近一次可逆操作，并在执行前返回具体操作预览
+- [x] 删除默认移入 `MCP::Trash`，保留原牌组、标签和暂停状态
+- [x] 永久删除必须存在真实回收记录、仍位于回收区并再次确认
+- [x] 批量添加、标签、移动、暂停使用一次性确认 Token；参数变化、过期和复用均拒绝
+- [x] `multi` 禁止修改类 action，避免绕过预览确认
+- [x] PC 兼容批量写入失败时回滚本批次已写入项
 
 ### 阶段 5：UI
 - [x] AnkiDroid 状态显示
@@ -107,24 +117,27 @@
 ## 待验证（需真机）
 
 - [ ] 参照 `docs/manual-test-checklist.md` 在真实 Android 手机上联调
-- [ ] AnkiDroid ContentProvider API 调用验证（含 `bulkInsert` 批量写入）
+- [ ] AnkiDroid ContentProvider API 调用验证（含逐条批量写入与回读）
 - [ ] 真机验证 `hasPermission()` 的 `checkPermission` 语义与授权流程
 - [ ] 真机验证“集合未初始化”场景下的重试一次是否生效
 - [ ] RakaHub 连接测试
 - [ ] 真实 AnkiDroid 添加卡片验证（单张 + 批量）
+- [ ] 真机验证回收、撤销、永久删除以及批量确认完整流程
 - [ ] 前台服务在后台的持久性
 
 ## 已知限制
 
 1. AnkiDroid ContentProvider API 的具体行为可能因版本而异
 2. 模型创建功能在某些 AnkiDroid 版本中可能受限
-3. 批量添加：因 `bulkInsert` 不返回 noteId，`noteIdsAvailable=false`；卡片 best-effort 移动到
-   目标牌组，单张失败不影响其他卡片（错误以原始 `index` 回传）
+3. 批量添加为获得真实 noteId 和可靠落盘，采用串行单条写入；大批量会比原生 `bulkInsert` 慢
 4. 部分手机厂商的后台管理策略可能影响服务持久性
+5. AnkiDroid 公开 API 只支持可靠暂停，不支持可靠取消暂停；因此批量暂停可预览，但不能自动撤销
+6. 清除应用数据或卸载 Bridge 会删除私有操作历史，历史操作将无法继续撤销或永久清理
 
 ## 下一步
 
 1. 真机测试 AnkiDroid ContentProvider API（见 `docs/manual-test-checklist.md`）
 2. 验证 RakaHub 连接
-3. 根据测试结果调整 ContentProvider 调用参数
-4. 完善 Release 签名配置（在仓库 Secrets 配置 `ANDROID_KEYSTORE_*` 四个密钥）
+3. 重点验证操作记录、回收站和批量确认在 RakaHub 的模型调用行为
+4. 根据真机结果调整 ContentProvider 调用参数
+5. 完善 Release 签名配置（在仓库 Secrets 配置 `ANDROID_KEYSTORE_*` 四个密钥）

@@ -5,8 +5,8 @@ import android.content.Intent
 import android.os.IBinder
 import android.util.Log
 import kotlinx.coroutines.*
-import xyz.chenmilin.ankimcpbridge.anki.AnkiDroidRepository
 import xyz.chenmilin.ankimcpbridge.anki.AnkiRepository
+import xyz.chenmilin.ankimcpbridge.anki.AnkiRepositoryProvider
 import xyz.chenmilin.ankimcpbridge.config.AppConfigRepository
 import xyz.chenmilin.ankimcpbridge.config.TokenManager
 import xyz.chenmilin.ankimcpbridge.logging.AppLogRepository
@@ -61,7 +61,7 @@ class McpForegroundService : Service() {
         val app = applicationContext
         val tokenManager = TokenManager(app)
         val ankiRepo: AnkiRepository = try {
-            AnkiDroidRepository(app)
+            AnkiRepositoryProvider.get(app)
         } catch (e: Exception) {
             // AnkiDroidRepository 构造本身不发起 I/O，通常不应失败；
             // 若失败则不启动服务并上报，避免使用假实现掩盖问题。

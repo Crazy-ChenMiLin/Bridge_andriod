@@ -20,12 +20,18 @@ import xyz.chenmilin.ankimcpbridge.anki.AnkiRepository
 import xyz.chenmilin.ankimcpbridge.anki.FieldMappingException
 import xyz.chenmilin.ankimcpbridge.anki.mapNoteFields
 import xyz.chenmilin.ankimcpbridge.anki.ModelNotFoundException
+import xyz.chenmilin.ankimcpbridge.anki.SafeAnkiRepository
 import xyz.chenmilin.ankimcpbridge.server.BusinessErrorCodes
+import xyz.chenmilin.ankimcpbridge.server.ConfirmationDecision
 import xyz.chenmilin.ankimcpbridge.server.McpTool
 import xyz.chenmilin.ankimcpbridge.server.McpToolCallResult
 import xyz.chenmilin.ankimcpbridge.server.McpToolContent
 import xyz.chenmilin.ankimcpbridge.server.McpToolDef
+import xyz.chenmilin.ankimcpbridge.server.MutationConfirmationStore
 import xyz.chenmilin.ankimcpbridge.server.ToolRegistry
+import xyz.chenmilin.ankimcpbridge.server.confirmationInvalidResult
+import xyz.chenmilin.ankimcpbridge.server.confirmationPreviewResult
+import xyz.chenmilin.ankimcpbridge.server.confirmationTokenSchema
 
 private fun emptySchema(): JsonObject = JsonObject(
     mapOf(
@@ -101,7 +107,7 @@ class PcVersionTool : McpTool {
 class PcMultiTool(private val toolRegistry: ToolRegistry) : McpTool {
     override val definition = McpToolDef(
         name = "multi",
-        description = "PC AnkiConnect compatible: run multiple supported actions in order.",
+        description = "PC AnkiConnect compatible for read-only actions. Mutating actions must be called directly so their mandatory preview and confirmation cannot be bypassed.",
         inputSchema = JsonObject(
             mapOf(
                 "type" to JsonPrimitive("object"),
@@ -125,6 +131,15 @@ class PcMultiTool(private val toolRegistry: ToolRegistry) : McpTool {
             ?: throwToolError(BusinessErrorCodes.INVALID_ARGUMENT, "缺少参数: actions")
         if (actions.size > 100) {
             return pcBusinessError(BusinessErrorCodes.BATCH_TOO_LARGE, "multi 一次最多执行 100 个 action")
+        }
+        val mutatingActions = actions.mapNotNull {
+            it.jsonObject["action"]?.jsonPrimitive?.content
+        }.filter { it in MUTATING_MULTI_ACTIONS }
+        if (mutatingActions.isNotEmpty()) {
+            return pcBusinessError(
+                BusinessErrorCodes.CONFIRMATION_INVALID,
+                "multi does not execute mutating actions; call these tools directly to preview and confirm: ${mutatingActions.distinct()}"
+            )
         }
         val results = actions.mapIndexed { index, element ->
             val action = element.jsonObject["action"]?.jsonPrimitive?.content
@@ -185,6 +200,12 @@ class PcMultiTool(private val toolRegistry: ToolRegistry) : McpTool {
         return McpToolCallResult(listOf(McpToolContent(text = JsonArray(results).toString())))
     }
 }
+
+private val MUTATING_MULTI_ACTIONS = setOf(
+    "addNote", "addNotes", "add_note", "add_notes", "add_basic_note", "add_basic_notes",
+    "updateNoteFields", "addTags", "removeTags", "replaceTags", "changeDeck", "suspend",
+    "rate_card", "deleteNotes", "delete_notes", "permanently_delete_notes", "undo_last_operation"
+)
 
 private fun noteFieldsToJson(fields: Map<String, String>): JsonObject =
     JsonObject(
@@ -580,17 +601,23 @@ class PcAddNoteTool(private val ankiRepository: AnkiRepository) : McpTool {
             val result = ankiRepository.addNote(
                 AddGenericNoteRequest(deck = deckName.trim(), noteTypeId = noteType.id, fields = fields, tags = tags)
             )
-            McpToolCallResult(listOf(McpToolContent(text = jsonLongOrNull(result.noteId).toString())), isError = !result.success)
+            McpToolCallResult(
+                listOf(McpToolContent(text = jsonLongOrNull(result.noteId).toString())),
+                isError = !result.success || !result.persisted
+            )
         } catch (e: Exception) {
             pcExceptionError(e)
         }
     }
 }
 
-class PcAddNotesTool(private val ankiRepository: AnkiRepository) : McpTool {
+class PcAddNotesTool(
+    private val ankiRepository: SafeAnkiRepository,
+    private val confirmations: MutationConfirmationStore
+) : McpTool {
     override val definition = McpToolDef(
         name = "addNotes",
-        description = "PC Anki MCP compatible alias: add up to 100 notes. Supports AnkiConnect-style per-note deckName/modelName and the Android bridge's shared top-level deckName/modelName.",
+        description = "PC Anki MCP compatible alias: add up to 100 notes. The first call returns a count/deck preview; show it to the user and wait for explicit confirmation before repeating the unchanged request with confirmationToken. Supports per-note or shared deckName/modelName.",
         inputSchema = JsonObject(
             mapOf(
                 "type" to JsonPrimitive("object"),
@@ -608,7 +635,8 @@ class PcAddNotesTool(private val ankiRepository: AnkiRepository) : McpTool {
                                 "type" to JsonPrimitive("string"),
                                 "enum" to JsonArray(listOf(JsonPrimitive("collection")))
                             )
-                        )
+                        ),
+                        "confirmationToken" to confirmationTokenSchema()
                     )
                 ),
                 "required" to JsonArray(listOf(JsonPrimitive("notes")))
@@ -626,7 +654,9 @@ class PcAddNotesTool(private val ankiRepository: AnkiRepository) : McpTool {
         if (notesArray.size > 100) return pcBusinessError(BusinessErrorCodes.BATCH_TOO_LARGE, "一次最多添加 100 张笔记")
         val sharedTags = args.stringList("tags")
         return try {
-            val noteIds = notesArray.mapIndexed { index, element ->
+            val output = MutableList<JsonElement>(notesArray.size) { JsonNull }
+            val candidates = mutableListOf<Pair<Int, AddGenericNoteRequest>>()
+            notesArray.forEachIndexed { index, element ->
                 val obj = element.jsonObject
                 val attachments = obj.unsupportedAttachmentNames()
                 if (attachments.isNotEmpty()) {
@@ -650,21 +680,40 @@ class PcAddNotesTool(private val ankiRepository: AnkiRepository) : McpTool {
                 duplicateOptions.putAll(obj)
                 val duplicateId = duplicateNoteIdOrNull(ankiRepository, noteType, fields, JsonObject(duplicateOptions))
                 if (duplicateId != null) {
-                    JsonNull
+                    output[index] = JsonNull
                 } else {
                     val noteTags = obj.stringList("tags")
-                    val result = ankiRepository.addNote(
-                        AddGenericNoteRequest(
+                    candidates.add(
+                        index to AddGenericNoteRequest(
                             deck = deckName.trim(),
                             noteTypeId = noteType.id,
                             fields = fields,
                             tags = (sharedTags + noteTags).distinct()
                         )
                     )
-                    jsonLongOrNull(result.noteId)
                 }
             }
-            McpToolCallResult(listOf(McpToolContent(text = JsonArray(noteIds).toString())))
+            if (candidates.isEmpty()) {
+                return McpToolCallResult(listOf(McpToolContent(text = JsonArray(output).toString())))
+            }
+            val targetDecks = candidates.map { it.second.deck }.distinct().joinToString(", ")
+            when (
+                val decision = confirmations.check(
+                    operation = "addNotes",
+                    arguments = arguments,
+                    affectedCount = candidates.size,
+                    target = targetDecks
+                )
+            ) {
+                is ConfirmationDecision.Preview -> return confirmationPreviewResult(decision)
+                is ConfirmationDecision.Invalid -> return confirmationInvalidResult(decision)
+                ConfirmationDecision.Confirmed -> Unit
+            }
+            val results = ankiRepository.addMultipleNotes(candidates.map { it.second })
+            candidates.forEachIndexed { resultIndex, candidate ->
+                output[candidate.first] = jsonLongOrNull(results[resultIndex].noteId)
+            }
+            McpToolCallResult(listOf(McpToolContent(text = JsonArray(output).toString())))
         } catch (e: Exception) {
             pcExceptionError(e)
         }
@@ -907,14 +956,22 @@ class PcGetDecksTool(private val ankiRepository: AnkiRepository) : McpTool {
     }
 }
 
-class PcSuspendTool(private val ankiRepository: AnkiRepository) : McpTool {
+class PcSuspendTool(
+    private val ankiRepository: AnkiRepository,
+    private val confirmations: MutationConfirmationStore
+) : McpTool {
     override val definition = McpToolDef(
         name = "suspend",
-        description = "AnkiConnect compatible alias: suspend cards by card id. Android cannot unsuspend through the public API.",
+        description = "AnkiConnect compatible alias: suspend cards by card id. More than one card requires a user-confirmed preview. Android cannot unsuspend through the public API.",
         inputSchema = JsonObject(
             mapOf(
                 "type" to JsonPrimitive("object"),
-                "properties" to JsonObject(mapOf("cards" to JsonObject(mapOf("type" to JsonPrimitive("array"))))),
+                "properties" to JsonObject(
+                    mapOf(
+                        "cards" to JsonObject(mapOf("type" to JsonPrimitive("array"))),
+                        "confirmationToken" to confirmationTokenSchema()
+                    )
+                ),
                 "required" to JsonArray(listOf(JsonPrimitive("cards")))
             )
         )
@@ -923,6 +980,28 @@ class PcSuspendTool(private val ankiRepository: AnkiRepository) : McpTool {
     override suspend fun call(arguments: JsonObject?): McpToolCallResult {
         val cardIds = arguments?.get("cards")?.jsonArray?.mapNotNull { it.jsonPrimitive.content.toLongOrNull() }
             ?: throwToolError(BusinessErrorCodes.INVALID_ARGUMENT, "缺少参数: cards")
+        val currentCards = try {
+            cardIds.distinct().mapNotNull { ankiRepository.presentCard(it) }.sortedBy { it.id }
+        } catch (e: Exception) {
+            return pcExceptionError(e)
+        }
+        val changingCount = currentCards.count { it.queue != -1 }
+        val stateFingerprint = currentCards.joinToString("|") { "${it.id}:${it.queue}" }
+        if (cardIds.distinct().size > 1) {
+            when (
+                val decision = confirmations.check(
+                    operation = "suspend",
+                    arguments = arguments,
+                    affectedCount = changingCount,
+                    target = "suspended",
+                    extraFingerprint = stateFingerprint
+                )
+            ) {
+                is ConfirmationDecision.Preview -> return confirmationPreviewResult(decision)
+                is ConfirmationDecision.Invalid -> return confirmationInvalidResult(decision)
+                ConfirmationDecision.Confirmed -> Unit
+            }
+        }
         return try {
             val updated = ankiRepository.suspendCards(cardIds)
             McpToolCallResult(listOf(McpToolContent(text = JsonPrimitive(updated > 0).toString())))
@@ -1078,15 +1157,21 @@ class PcGetTagsTool(private val ankiRepository: AnkiRepository) : McpTool {
     }
 }
 
-class PcDeleteNotesTool(private val ankiRepository: AnkiRepository) : McpTool {
+class PcDeleteNotesTool(
+    private val ankiRepository: AnkiRepository,
+    private val confirmations: MutationConfirmationStore
+) : McpTool {
     override val definition = McpToolDef(
         name = "deleteNotes",
-        description = "PC AnkiConnect compatible: delete notes by explicit note IDs. Deleting a note also removes its cards.",
+        description = "Safe Android alias: preview and move notes to MCP::Trash. Tags and suspension state are preserved; use undo_last_operation to restore. This does not permanently delete notes.",
         inputSchema = JsonObject(
             mapOf(
                 "type" to JsonPrimitive("object"),
                 "properties" to JsonObject(
-                    mapOf("notes" to JsonObject(mapOf("type" to JsonPrimitive("array"))))
+                    mapOf(
+                        "notes" to JsonObject(mapOf("type" to JsonPrimitive("array"))),
+                        "confirmationToken" to confirmationTokenSchema()
+                    )
                 ),
                 "required" to JsonArray(listOf(JsonPrimitive("notes")))
             )
@@ -1105,9 +1190,35 @@ class PcDeleteNotesTool(private val ankiRepository: AnkiRepository) : McpTool {
         if (ids.size > 100) {
             return pcBusinessError(BusinessErrorCodes.BATCH_TOO_LARGE, "deleteNotes supports at most 100 note IDs per call")
         }
+        val existingIds = try {
+            ankiRepository.notesInfo(ids).map { it.id }.sorted()
+        } catch (e: Exception) {
+            return pcExceptionError(e)
+        }
+        when (
+            val decision = confirmations.check(
+                operation = "deleteNotes",
+                arguments = arguments,
+                affectedCount = existingIds.size,
+                target = SafeAnkiRepository.TRASH_DECK_NAME,
+                extraFingerprint = existingIds.joinToString(",")
+            )
+        ) {
+            is ConfirmationDecision.Preview -> return confirmationPreviewResult(decision)
+            is ConfirmationDecision.Invalid -> return confirmationInvalidResult(decision)
+            ConfirmationDecision.Confirmed -> Unit
+        }
         return try {
-            val deleted = ankiRepository.deleteNotes(ids)
-            McpToolCallResult(listOf(McpToolContent(text = JsonNull.toString())), isError = deleted != ids.size)
+            val trashed = ankiRepository.deleteNotes(ids)
+            val json = JsonObject(
+                mapOf(
+                    "requested" to JsonPrimitive(ids.size),
+                    "trashed" to JsonPrimitive(trashed),
+                    "trashDeck" to JsonPrimitive(SafeAnkiRepository.TRASH_DECK_NAME),
+                    "undoAvailable" to JsonPrimitive(trashed > 0)
+                )
+            )
+            McpToolCallResult(listOf(McpToolContent(text = json.toString())), isError = trashed != ids.size)
         } catch (e: Exception) {
             pcExceptionError(e)
         }
@@ -1117,18 +1228,20 @@ class PcDeleteNotesTool(private val ankiRepository: AnkiRepository) : McpTool {
 abstract class PcTagMutationTool(
     private val ankiRepository: AnkiRepository,
     private val toolName: String,
-    private val add: Boolean
+    private val add: Boolean,
+    private val confirmations: MutationConfirmationStore
 ) : McpTool {
     override val definition = McpToolDef(
         name = toolName,
-        description = "PC Anki MCP compatible: ${if (add) "add" else "remove"} space-separated tags on notes.",
+        description = "PC Anki MCP compatible: ${if (add) "add" else "remove"} space-separated tags on notes. More than one note requires a user-confirmed preview.",
         inputSchema = JsonObject(
             mapOf(
                 "type" to JsonPrimitive("object"),
                 "properties" to JsonObject(
                     mapOf(
                         "notes" to JsonObject(mapOf("type" to JsonPrimitive("array"))),
-                        "tags" to JsonObject(mapOf("type" to JsonPrimitive("string")))
+                        "tags" to JsonObject(mapOf("type" to JsonPrimitive("string"))),
+                        "confirmationToken" to confirmationTokenSchema()
                     )
                 ),
                 "required" to JsonArray(listOf(JsonPrimitive("notes"), JsonPrimitive("tags")))
@@ -1141,6 +1254,32 @@ abstract class PcTagMutationTool(
             ?: throwToolError(BusinessErrorCodes.INVALID_ARGUMENT, "缺少参数: notes")
         val tags = arguments["tags"]?.jsonPrimitive?.content?.split(" ")?.filter { it.isNotBlank() }
             ?: throwToolError(BusinessErrorCodes.INVALID_ARGUMENT, "缺少参数: tags")
+        val currentNotes = try {
+            ankiRepository.notesInfo(ids.distinct()).sortedBy { it.id }
+        } catch (e: Exception) {
+            return pcExceptionError(e)
+        }
+        val changingCount = currentNotes.count { note ->
+            if (add) !note.tags.containsAll(tags) else tags.any { it in note.tags }
+        }
+        val stateFingerprint = currentNotes.joinToString("|") { note ->
+            "${note.id}:${note.tags.sorted().joinToString(",")}"
+        }
+        if (ids.distinct().size > 1) {
+            when (
+                val decision = confirmations.check(
+                    operation = toolName,
+                    arguments = arguments,
+                    affectedCount = changingCount,
+                    target = tags.joinToString(" "),
+                    extraFingerprint = stateFingerprint
+                )
+            ) {
+                is ConfirmationDecision.Preview -> return confirmationPreviewResult(decision)
+                is ConfirmationDecision.Invalid -> return confirmationInvalidResult(decision)
+                ConfirmationDecision.Confirmed -> Unit
+            }
+        }
         return try {
             if (add) ankiRepository.addTags(ids, tags) else ankiRepository.removeTags(ids, tags)
             McpToolCallResult(listOf(McpToolContent(text = JsonNull.toString())))
@@ -1150,14 +1289,19 @@ abstract class PcTagMutationTool(
     }
 }
 
-class PcAddTagsTool(ankiRepository: AnkiRepository) : PcTagMutationTool(ankiRepository, "addTags", add = true)
+class PcAddTagsTool(ankiRepository: AnkiRepository, confirmations: MutationConfirmationStore) :
+    PcTagMutationTool(ankiRepository, "addTags", add = true, confirmations = confirmations)
 
-class PcRemoveTagsTool(ankiRepository: AnkiRepository) : PcTagMutationTool(ankiRepository, "removeTags", add = false)
+class PcRemoveTagsTool(ankiRepository: AnkiRepository, confirmations: MutationConfirmationStore) :
+    PcTagMutationTool(ankiRepository, "removeTags", add = false, confirmations = confirmations)
 
-class PcReplaceTagsTool(private val ankiRepository: AnkiRepository) : McpTool {
+class PcReplaceTagsTool(
+    private val ankiRepository: AnkiRepository,
+    private val confirmations: MutationConfirmationStore
+) : McpTool {
     override val definition = McpToolDef(
         name = "replaceTags",
-        description = "PC Anki MCP compatible: rename one tag across selected notes.",
+        description = "PC Anki MCP compatible: rename one tag across selected notes. More than one note requires a user-confirmed preview.",
         inputSchema = JsonObject(
             mapOf(
                 "type" to JsonPrimitive("object"),
@@ -1167,7 +1311,8 @@ class PcReplaceTagsTool(private val ankiRepository: AnkiRepository) : McpTool {
                         "tagToReplace" to JsonObject(mapOf("type" to JsonPrimitive("string"))),
                         "tag_to_replace" to JsonObject(mapOf("type" to JsonPrimitive("string"))),
                         "replaceWithTag" to JsonObject(mapOf("type" to JsonPrimitive("string"))),
-                        "replace_with_tag" to JsonObject(mapOf("type" to JsonPrimitive("string")))
+                        "replace_with_tag" to JsonObject(mapOf("type" to JsonPrimitive("string"))),
+                        "confirmationToken" to confirmationTokenSchema()
                     )
                 ),
                 "required" to JsonArray(listOf(JsonPrimitive("notes")))
@@ -1182,6 +1327,30 @@ class PcReplaceTagsTool(private val ankiRepository: AnkiRepository) : McpTool {
             ?: throwToolError(BusinessErrorCodes.INVALID_ARGUMENT, "缺少参数: tagToReplace")
         val to = arguments.stringValue("replaceWithTag", "replace_with_tag")
             ?: throwToolError(BusinessErrorCodes.INVALID_ARGUMENT, "缺少参数: replaceWithTag")
+        val currentNotes = try {
+            ankiRepository.notesInfo(ids.distinct()).sortedBy { it.id }
+        } catch (e: Exception) {
+            return pcExceptionError(e)
+        }
+        val changingCount = if (from == to) 0 else currentNotes.count { from in it.tags }
+        val stateFingerprint = currentNotes.joinToString("|") { note ->
+            "${note.id}:${note.tags.sorted().joinToString(",")}"
+        }
+        if (ids.distinct().size > 1) {
+            when (
+                val decision = confirmations.check(
+                    operation = "replaceTags",
+                    arguments = arguments,
+                    affectedCount = changingCount,
+                    target = "$from -> $to",
+                    extraFingerprint = stateFingerprint
+                )
+            ) {
+                is ConfirmationDecision.Preview -> return confirmationPreviewResult(decision)
+                is ConfirmationDecision.Invalid -> return confirmationInvalidResult(decision)
+                ConfirmationDecision.Confirmed -> Unit
+            }
+        }
         return try {
             val updated = ankiRepository.replaceTags(ids, from, to)
             McpToolCallResult(listOf(McpToolContent(text = JsonObject(mapOf("updated" to JsonPrimitive(updated))).toString())))
@@ -1402,17 +1571,21 @@ class PcPresentCardTool(private val ankiRepository: AnkiRepository) : McpTool {
     }
 }
 
-class PcChangeDeckTool(private val ankiRepository: AnkiRepository) : McpTool {
+class PcChangeDeckTool(
+    private val ankiRepository: AnkiRepository,
+    private val confirmations: MutationConfirmationStore
+) : McpTool {
     override val definition = McpToolDef(
         name = "changeDeck",
-        description = "PC Anki MCP compatible: move cards to another deck, creating the deck if needed.",
+        description = "PC Anki MCP compatible: move cards to another deck, creating the deck if needed. More than one card requires a user-confirmed preview.",
         inputSchema = JsonObject(
             mapOf(
                 "type" to JsonPrimitive("object"),
                 "properties" to JsonObject(
                     mapOf(
                         "cards" to JsonObject(mapOf("type" to JsonPrimitive("array"))),
-                        "deck" to JsonObject(mapOf("type" to JsonPrimitive("string"), "minLength" to JsonPrimitive(1)))
+                        "deck" to JsonObject(mapOf("type" to JsonPrimitive("string"), "minLength" to JsonPrimitive(1))),
+                        "confirmationToken" to confirmationTokenSchema()
                     )
                 ),
                 "required" to JsonArray(listOf(JsonPrimitive("cards"), JsonPrimitive("deck")))
@@ -1426,6 +1599,28 @@ class PcChangeDeckTool(private val ankiRepository: AnkiRepository) : McpTool {
         val deck = arguments["deck"]?.jsonPrimitive?.content
             ?: throwToolError(BusinessErrorCodes.INVALID_ARGUMENT, "缺少参数: deck")
         if (deck.isBlank()) return pcBusinessError(BusinessErrorCodes.DECK_NAME_EMPTY, "deck 不能为空")
+        val currentCards = try {
+            cards.distinct().mapNotNull { ankiRepository.presentCard(it) }.sortedBy { it.id }
+        } catch (e: Exception) {
+            return pcExceptionError(e)
+        }
+        val changingCount = currentCards.count { !it.deckName.equals(deck, ignoreCase = true) }
+        val stateFingerprint = currentCards.joinToString("|") { "${it.id}:${it.deckId}:${it.deckName}" }
+        if (cards.distinct().size > 1) {
+            when (
+                val decision = confirmations.check(
+                    operation = "changeDeck",
+                    arguments = arguments,
+                    affectedCount = changingCount,
+                    target = deck,
+                    extraFingerprint = stateFingerprint
+                )
+            ) {
+                is ConfirmationDecision.Preview -> return confirmationPreviewResult(decision)
+                is ConfirmationDecision.Invalid -> return confirmationInvalidResult(decision)
+                ConfirmationDecision.Confirmed -> Unit
+            }
+        }
         return try {
             ankiRepository.changeDeck(cards, deck)
             McpToolCallResult(listOf(McpToolContent(text = JsonNull.toString())))
